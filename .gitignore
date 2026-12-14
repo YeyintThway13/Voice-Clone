@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+*.pyc
+outputs/
+samples/*.wav
+samples/*.m4a
+samples/*.mp3
+samples/*.flac
+samples/*.ogg
+samples/*.webm
+!samples/.gitkeep
+.DS_Store
+Thumbs.db
