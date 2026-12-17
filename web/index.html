@@ -1126,6 +1126,7 @@
         reuse: "Reuse",
         del: "Delete",
         confirmDel: "Confirm?",
+        statusDownloading: "Downloading VoxCPM2 (~5 GB)…",
         statusLoading: "Loading VoxCPM2…",
         statusGenerating: "Generating…",
         statusReady: "Ready",
@@ -1134,6 +1135,7 @@
         errNoText: "Write or paste your script first.",
         errNoVoice: "Select or upload a reference voice clip first.",
         errNoTranscript: "Ultimate mode requires the exact transcript of the reference clip.",
+        errServerLost: "Lost connection to the local server. Check the Terminal window — it may have closed or run out of memory.",
         refClipMeta: "Reference clip",
       },
       my: {
@@ -1191,6 +1193,7 @@
         reuse: "ပြန်သုံး",
         del: "ဖျက်",
         confirmDel: "သေချာလား?",
+        statusDownloading: "VoxCPM2 (~5 GB) ဒေါင်းလုဒ်ဆွဲနေသည်…",
         statusLoading: "VoxCPM2 ဖွင့်နေသည်…",
         statusGenerating: "အသံဖန်တီးနေသည်…",
         statusReady: "အသင့်ဖြစ်ပြီ",
@@ -1199,6 +1202,7 @@
         errNoText: "ပြောစေချင်သော စာသားကို အရင်ထည့်ပါ။",
         errNoVoice: "နမူနာအသံဖိုင်ကို အရင်ရွေးပါ သို့မဟုတ် ထည့်ပါ။",
         errNoTranscript: "အတိကျဆုံးပုံစံအတွက် နမူနာအသံထဲမှ စာသားအတိအကျ ထည့်ပေးရန် လိုအပ်ပါသည်။",
+        errServerLost: "ဆာဗာနှင့် ချိတ်ဆက်မှု ပြတ်တောက်သွားပါသည်။ Terminal ဝင်းဒိုးကို စစ်ဆေးပါ — ပိတ်သွားခြင်း သို့မဟုတ် RAM မလုံလောက်ခြင်း ဖြစ်နိုင်ပါသည်။",
         refClipMeta: "နမူနာအသံ",
       },
     };
@@ -1218,6 +1222,7 @@
     let selectedSample = "";
     let currentPlayingUrl = "";
     let lastProgressMsg = "";
+    let activeWatchedJobId = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -1410,13 +1415,23 @@
       els.errorBox.classList.toggle("hidden", !msg);
     }
 
+    function formatProgressLabel(stage, fallbackMsg) {
+      if (stage === "downloading") return t("statusDownloading");
+      if (stage === "loading") return t("statusLoading");
+      return fallbackMsg || t("statusGenerating");
+    }
+
     /* Status */
     async function refreshStatus() {
       try {
         const res = await fetch("/api/status");
         const s = await res.json();
-        lastProgressMsg = (s.progress && s.progress.message) ? s.progress.message : "";
-        if (s.model_loading) {
+        const prog = s.progress || {};
+        lastProgressMsg = formatProgressLabel(prog.stage, prog.message || "");
+        if (s.model_downloading) {
+          els.statusBadge.dataset.state = "busy";
+          els.statusText.textContent = t("statusDownloading");
+        } else if (s.model_loading) {
           els.statusBadge.dataset.state = "busy";
           els.statusText.textContent = t("statusLoading");
         } else if (s.generating) {
@@ -1424,10 +1439,15 @@
           els.statusText.textContent = lastProgressMsg || t("statusGenerating");
         } else if (s.model_loaded) {
           els.statusBadge.dataset.state = "ready";
-          els.statusText.textContent = `${t("statusReady")} · ${s.vram_allocated_gb} GB VRAM`;
+          els.statusText.textContent = s.device_id === "cuda"
+            ? `${t("statusReady")} · ${s.vram_allocated_gb} GB VRAM`
+            : `${t("statusReady")} · ${s.device}`;
         } else {
           els.statusBadge.dataset.state = "idle";
           els.statusText.textContent = `${s.device} · ${t("statusStandby")}`;
+        }
+        if (s.active_job_id && !activeWatchedJobId) {
+          watchGenerationJob(s.active_job_id);
         }
       } catch {
         els.statusBadge.dataset.state = "idle";
@@ -1746,8 +1766,80 @@
     els.cancelBtn.addEventListener("click", async () => {
       els.cancelBtn.disabled = true;
       els.cancelBtn.textContent = t("stopping");
-      await fetch("/api/cancel", { method: "POST" });
+      await fetch("/api/cancel", { method: "POST" }).catch(() => {});
     });
+
+    async function watchGenerationJob(jobId, startedMs = Date.now()) {
+      if (activeWatchedJobId === jobId) return;
+      activeWatchedJobId = jobId;
+
+      els.generateBtn.disabled = true;
+      els.cancelBtn.classList.remove("hidden");
+      els.cancelBtn.disabled = false;
+      els.cancelBtn.textContent = t("stop");
+
+      const timer = setInterval(() => {
+        const sec = ((Date.now() - startedMs) / 1000).toFixed(1);
+        els.generateLabel.textContent = `${lastProgressMsg || t("generating")} (${sec}s)`;
+      }, 250);
+
+      let networkFailures = 0;
+      try {
+        while (true) {
+          try {
+            const jobRes = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`);
+            if (!jobRes.ok) {
+              const errData = await jobRes.json().catch(() => ({}));
+              throw new Error(errData.detail || "Generation job failed.");
+            }
+            const job = await jobRes.json();
+            networkFailures = 0;
+
+            if (job.started_at && Number.isFinite(job.started_at)) {
+              startedMs = Math.min(startedMs, job.started_at * 1000);
+            }
+            lastProgressMsg = formatProgressLabel(job.stage, job.message || "");
+
+            if (job.status === "done" && job.result) {
+              const data = job.result;
+              await loadHistory();
+              playInTransport({
+                url: data.url,
+                name: data.sample,
+                meta: `${data.mode} · ${data.duration}s @ 48 kHz · ${data.elapsed}s gen`,
+                downloadName: data.filename,
+              });
+              break;
+            }
+            if (job.status === "error" || job.status === "cancelled") {
+              throw new Error(job.error || "Generation failed.");
+            }
+
+            refreshStatus();
+          } catch (pollErr) {
+            // Retry transient network errors a few times before declaring server lost
+            if (pollErr instanceof TypeError) {
+              networkFailures += 1;
+              if (networkFailures >= 5) {
+                throw new Error(t("errServerLost"));
+              }
+            } else {
+              throw pollErr;
+            }
+          }
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+      } catch (err) {
+        showError(err instanceof TypeError ? t("errServerLost") : err.message);
+      } finally {
+        clearInterval(timer);
+        activeWatchedJobId = null;
+        els.generateBtn.disabled = false;
+        els.generateLabel.textContent = t("generate");
+        els.cancelBtn.classList.add("hidden");
+        refreshStatus();
+      }
+    }
 
     els.generateBtn.addEventListener("click", async () => {
       showError("");
@@ -1783,34 +1875,14 @@
 
       const started = Date.now();
       els.generateBtn.disabled = true;
-      els.cancelBtn.classList.remove("hidden");
-      els.cancelBtn.disabled = false;
-      els.cancelBtn.textContent = t("stop");
-
-      const timer = setInterval(() => {
-        const sec = ((Date.now() - started) / 1000).toFixed(1);
-        els.generateLabel.textContent = `${lastProgressMsg || t("generating")} (${sec}s)`;
-      }, 250);
-      const poll = setInterval(refreshStatus, 1000);
-      refreshStatus();
 
       try {
         const res = await fetch("/api/generate", { method: "POST", body: fd });
-        const data = await res.json();
+        const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || "Generation failed.");
-
-        await loadHistory();
-        playInTransport({
-          url: data.url,
-          name: data.sample,
-          meta: `${data.mode} · ${data.duration}s @ 48 kHz · ${data.elapsed}s gen`,
-          downloadName: data.filename,
-        });
+        await watchGenerationJob(data.job_id, started);
       } catch (err) {
-        showError(err.message);
-      } finally {
-        clearInterval(timer);
-        clearInterval(poll);
+        showError(err instanceof TypeError ? t("errServerLost") : err.message);
         els.generateBtn.disabled = false;
         els.generateLabel.textContent = t("generate");
         els.cancelBtn.classList.add("hidden");

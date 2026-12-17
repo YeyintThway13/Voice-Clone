@@ -40,7 +40,21 @@ if [ ! -x ".venv/bin/python" ]; then
 fi
 
 export VOXCPM_OPEN_BROWSER=1
+export PYTORCH_ENABLE_MPS_FALLBACK=1
 echo "Starting VoxCPM2 Studio at http://127.0.0.1:7860 ..."
 echo "Keep this window open while using the app. Press Ctrl+C to stop."
 echo ""
+set +e
 .venv/bin/python app.py
+EXIT_CODE=$?
+if [ "$EXIT_CODE" -ne 0 ]; then
+    echo ""
+    echo "========================================================"
+    echo "  Server exited with code $EXIT_CODE."
+    if [ "$EXIT_CODE" -eq 137 ]; then
+        echo "  macOS killed the process (out of memory / SIGKILL)."
+        echo "  Try closing heavy apps or running with: VOXCPM_DEVICE=cpu"
+    fi
+    echo "========================================================"
+    read -n 1 -s -r -p "Press any key to close..."
+fi
